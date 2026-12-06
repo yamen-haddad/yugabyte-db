@@ -343,8 +343,18 @@ Status RestoreSysCatalogState::PatchAndAddRestoringTablets() {
         RETURN_NOT_OK(AddRestoringEntry(child.first, child.second,
                                         &buffer, SysRowEntryType::TABLET));
       }
-      // Hide the parent tablet.
-      FillHideInformation(split_info.parent.second->table_id(), split_info.parent.second);
+      // Hide the parent tablet. Its table is missing from retained_existing_tables_ when the table
+      // is hidden now, e.g. dropped after the restore time. The parent is hidden now too, since
+      // PrepareForSnapshotRestore waited for that, so keep the schedules that retain it.
+      auto* parent_pb = split_info.parent.second;
+      if (!FillHideInformation(parent_pb->table_id(), parent_pb)) {
+        parent_pb->set_hide_hybrid_time(restoration_.write_time.ToUint64());
+        auto it = existing_objects_.tablets.find(split_info.parent.first);
+        if (it != existing_objects_.tablets.end()) {
+          *parent_pb->mutable_retained_by_snapshot_schedules() =
+              it->second.retained_by_snapshot_schedules();
+        }
+      }
       RETURN_NOT_OK(AddRestoringEntry(split_info.parent.first, split_info.parent.second, &buffer,
                                       SysRowEntryType::TABLET, DoTsRestore::kFalse));
     }
@@ -353,18 +363,20 @@ Status RestoreSysCatalogState::PatchAndAddRestoringTablets() {
   return Status::OK();
 }
 
-void RestoreSysCatalogState::FillHideInformation(
+bool RestoreSysCatalogState::FillHideInformation(
     TableId table_id, SysTabletsEntryPB* pb, bool set_hide_time) {
   auto it = retained_existing_tables_.find(table_id);
-  if (it != retained_existing_tables_.end()) {
-    if (set_hide_time) {
-      pb->set_hide_hybrid_time(restoration_.write_time.ToUint64());
-    }
-    auto& out_schedules = *pb->mutable_retained_by_snapshot_schedules();
-    for (const auto& schedule_id : it->second) {
-      out_schedules.Add()->assign(schedule_id.AsSlice().cdata(), schedule_id.size());
-    }
+  if (it == retained_existing_tables_.end()) {
+    return false;
   }
+  if (set_hide_time) {
+    pb->set_hide_hybrid_time(restoration_.write_time.ToUint64());
+  }
+  auto& out_schedules = *pb->mutable_retained_by_snapshot_schedules();
+  for (const auto& schedule_id : it->second) {
+    out_schedules.Add()->assign(schedule_id.AsSlice().cdata(), schedule_id.size());
+  }
+  return true;
 }
 
 // Iterate through the restoring state, compute the entries to write to the sys catalog to restore

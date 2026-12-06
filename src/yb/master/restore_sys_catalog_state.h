@@ -156,7 +156,8 @@ class RestoreSysCatalogState {
 
   Status PatchAndAddRestoringTablets();
 
-  void FillHideInformation(TableId table_id, SysTabletsEntryPB* pb, bool set_hide_time = true);
+  // Returns false, and leaves pb unchanged, if table_id is not a table that is live now.
+  bool FillHideInformation(TableId table_id, SysTabletsEntryPB* pb, bool set_hide_time = true);
 
   struct Objects {
     std::unordered_map<NamespaceId, SysNamespaceEntryPB> namespaces;

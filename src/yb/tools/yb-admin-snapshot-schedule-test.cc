@@ -4854,6 +4854,54 @@ TEST_F(YbAdminRestoreDuringSplit, RestoreBeforeParentHidden) {
   ASSERT_EQ(rows, kNumRows + 5);
 }
 
+// Same restore point as RestoreBeforeParentHidden, but the table is dropped (hidden by the
+// schedule) before the restore. The restore must still hide the split parent, or the master keeps
+// an unfinished split forever and every later restore and split of the children is blocked.
+TEST_F(YbAdminRestoreDuringSplit, RestoreDroppedTableBeforeParentHidden) {
+  const int kNumRows = 10000;
+
+  SetRf1Flags();
+
+  auto schedule_id = ASSERT_RESULT(PrepareCql());
+
+  auto conn = ASSERT_RESULT(CqlConnect(client::kTableName.namespace_name()));
+
+  ASSERT_RESULT(CreateTableAndInsertData(&conn, kNumRows));
+
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_skip_deleting_split_tablets", "true"));
+
+  ASSERT_OK(test_admin_client_->SplitTabletAndWait(
+      client::kTableName.namespace_name(), client::kTableName.table_name(),
+      /* wait_for_parent_deletion */ false));
+
+  Timestamp time(ASSERT_RESULT(WallClock()->Now()).time_point);
+  LOG(INFO) << "Restore time " << time.ToHumanReadableTime();
+
+  ASSERT_OK(InsertBatch(&conn, kNumRows, kNumRows + 4));
+
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_skip_deleting_split_tablets", "false"));
+  ASSERT_OK(WaitFor(
+      [this]() { return test_admin_client_->IsTabletSplittingComplete(
+          /* wait_for_parent_deletion */ true); },
+      30s * kTimeMultiplier, "Wait for the split parent to be hidden"));
+
+  ASSERT_OK(conn.ExecuteQueryFormat("DROP TABLE $0", client::kTableName.table_name()));
+
+  LOG(INFO) << "Restoring to time " << time.ToHumanReadableTime();
+  ASSERT_OK(RestoreSnapshotSchedule(schedule_id, time));
+
+  // The next restore waits for exactly this check before it starts.
+  ASSERT_OK(WaitFor(
+      [this]() { return test_admin_client_->IsTabletSplittingComplete(
+          /* wait_for_parent_deletion */ true); },
+      30s * kTimeMultiplier, "Wait for the split parent to be hidden after the restore"));
+
+  // Reconnect because of caching issues with YCQL.
+  conn = ASSERT_RESULT(CqlConnect(client::kTableName.namespace_name()));
+  ASSERT_EQ(ASSERT_RESULT(GetRowCount(&conn)), kNumRows);
+  ASSERT_EQ(ASSERT_RESULT(GetTabletCount(test_admin_client_.get())), 2);
+}
+
 TEST_F_EX(YbAdminSnapshotScheduleTest, RestoreAfterSplit, YbAdminRestoreAfterSplitTest) {
   const int kNumRows = 10000;
 
